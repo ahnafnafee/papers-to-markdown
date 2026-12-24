@@ -18,7 +18,7 @@ from threading import Lock
 from .model import Block, Document, Region, atomic_json, digest, fingerprint, document_assets
 from .source import open_native_pdf
 
-ADAPTER_VERSION = "12"
+ADAPTER_VERSION = "14"
 _converters: dict[tuple, object] = {}
 
 
@@ -175,8 +175,22 @@ def line_number_marks(pdf) -> dict[int, list[dict]]:
     candidates, pages = {}, {}
     for number, page in enumerate(pdf.pages, 1):
         words = page.extract_words()
-        digits = [w for w in words if re.fullmatch(r"\d{1,5}", w["text"])]
         others = [w for w in words if not re.fullmatch(r"\d{1,5}", w["text"])]
+        # Read numbers from characters: in PDFs without space glyphs a margin
+        # number is glued to the neighbouring word (`LSL70`).
+        digits, run = [], None
+        for char in sorted(page.chars, key=lambda c: (round(c["top"]), c["x0"])):
+            if (char["text"] in "0123456789" and run and abs(char["top"] - run["top"]) < 1
+                    and 0 <= char["x0"] - run["x1"] < char["size"] * .3):
+                run["text"] += char["text"]
+                run["x1"], run["bottom"] = char["x1"], max(run["bottom"], char["bottom"])
+                continue
+            if run and len(run["text"]) <= 5:
+                digits.append(run)
+            run = ({"text": char["text"], "x0": char["x0"], "x1": char["x1"], "top": char["top"],
+                    "bottom": char["bottom"]} if char["text"] in "0123456789" else None)
+        if run and len(run["text"]) <= 5:
+            digits.append(run)
         pages[number] = (digits, others)
         columns = {}
         for word in digits:
@@ -189,7 +203,12 @@ def line_number_marks(pdf) -> dict[int, list[dict]]:
                 continue
             left, right = min(w["x0"] for w in column), max(w["x1"] for w in column)
             beside = [w for w in others if column[0]["top"] - 2 <= w["top"] <= column[-1]["bottom"] + 2]
-            if all(w["x0"] >= right for w in beside) or all(w["x1"] <= left for w in beside):
+            # A word with a number glued to its edge is a line that touches the column.
+            blocking = [w for w in beside if w["x1"] > left and w["x0"] < right
+                        and not re.search(r"^\d|\d$", w["text"])]
+            margin = all(w["x0"] >= right for w in beside) or all(w["x1"] <= left for w in beside)
+            gutter = not blocking and abs((left + right) / 2 - float(page.width) / 2) < .08 * float(page.width)
+            if margin or gutter:
                 candidates.setdefault(key, set()).add(number)
     needed = 1 if len(pdf.pages) < 4 else 2
     keys = {k for k, found in candidates.items() if len(found) >= needed}
@@ -200,6 +219,33 @@ def line_number_marks(pdf) -> dict[int, list[dict]]:
             marks[number] = [{"text": w["text"], "bbox": [w["x0"], w["top"], w["x1"], w["bottom"]]}
                              for w in sorted(found, key=lambda w: w["top"])]
     return marks
+
+def index_paragraphs(item) -> list[str]:
+    """Read a page the parser mistook for a table of contents.
+
+    A column of manuscript line numbers beside text makes Docling label a whole
+    reference or title page `document_index`, which carries no plain text.
+    Rebuild its lines from the cells, drop the number cells, and start a new
+    paragraph after a line that ends a sentence when the next one starts anew.
+    """
+    rows: dict[int, list[tuple[int, str]]] = {}
+    for cell in getattr(getattr(item, "data", None), "table_cells", None) or []:
+        text = re.sub(r"^(?:\d{1,5}\s+){2,}", "", clean_text(cell.text))
+        if text and not re.fullmatch(r"[\d\s]+", text):
+            rows.setdefault(cell.start_row_offset_idx, []).append((cell.start_col_offset_idx, text))
+    paragraphs, current = [], ""
+    for _, row in sorted(rows.items()):
+        line = " ".join(text for _, text in sorted(row))
+        if current and re.search(r"[.)\]]$", current) and re.match(r"[*A-Z\u201c\"(\[]", line):
+            paragraphs.append(current)
+            current = line
+        elif current.endswith("-") and line[:1].islower():
+            current = current[:-1] + line
+        else:
+            current = (current + " " + line).strip()
+    if current:
+        paragraphs.append(current)
+    return paragraphs
 
 
 def strip_line_numbers(text: str, numbers: list[str]) -> str:
@@ -675,6 +721,12 @@ def normalize(raw: dict, source: Path, cache: Path, extraction: dict) -> Documen
                                 "regions": [r.__dict__ for r in regions]})
                 continue
             if item.self_ref in caption_refs:
+                continue
+            if label == "document_index":
+                for part_no, part in enumerate(index_paragraphs(item)):
+                    block = Block(id=f"b{number:05}-{part_no:02}", kind="paragraph", regions=regions)
+                    block.text, block.spans = _native_format(part, regions, pdf, block_id=block.id, cache=cache)
+                    blocks.append(block)
                 continue
             if marks and re.fullmatch(r"[\d\s]+", text) and margin_only(regions):
                 continue  # A margin line number; its region is listed under removed.

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from reading.cli import select_inputs
 from reading.epub import plain_segments, render_epub, text_html, block_html, xhtml
-from reading.extract import _native_format, _prepare_fragments, _group_panels, _ink_box, clean_text, item_text, select_title, strip_line_numbers
+from reading.extract import _native_format, _prepare_fragments, _group_panels, _ink_box, clean_text, item_text, select_title, strip_line_numbers, index_paragraphs
 from reading.model import Block, Document, ReadingProfile, Region, atomic_json, digest, document_assets
 from reading.pdf import tex_escape, text_tex
 from reading.pipeline import receipt_matches
@@ -138,6 +138,17 @@ class NativeNotationTests(unittest.TestCase):
         self.assertEqual(strip_line_numbers("we tested 82 people on day 3", ["80", "81", "82", "83"]),
                          "we tested 82 people on day 3")
 
+    def test_line_numbered_page_read_as_index_keeps_its_text(self):
+        def cell(row, col, text):
+            return SimpleNamespace(start_row_offset_idx=row, start_col_offset_idx=col, text=text)
+        item = SimpleNamespace(data=SimpleNamespace(table_cells=[
+            cell(0, 0, "1"), cell(0, 1, "Easton, G. (2010). Critical realism in case study re-"),
+            cell(1, 0, "2"), cell(1, 1, "search. Industrial Marketing Management, 39, 118."),
+            cell(2, 0, "3"), cell(2, 1, "Jackson, S. A. (1996). Toward a conceptual understanding."),
+        ]))
+        self.assertEqual(index_paragraphs(item), [
+            "Easton, G. (2010). Critical realism in case study research. Industrial Marketing Management, 39, 118.",
+            "Jackson, S. A. (1996). Toward a conceptual understanding."])
     def test_inline_crop_uses_glyph_outline_instead_of_shifted_font_box(self):
         char = {"x0": 20, "top": 80, "x1": 30, "bottom": 90,
                 "matrix": (1, 0, 0, 1, 20, 712)}
