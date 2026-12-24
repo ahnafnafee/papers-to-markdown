@@ -18,7 +18,7 @@ from threading import Lock
 from .model import Block, Document, Region, atomic_json, digest, fingerprint, document_assets
 from .source import open_native_pdf
 
-ADAPTER_VERSION = "10"
+ADAPTER_VERSION = "12"
 _converters: dict[tuple, object] = {}
 
 
@@ -86,6 +86,146 @@ def item_text(item) -> str:
         text = marker + " " + text
     return text
 
+def glyph_repairs(pdf) -> dict[str, dict[str, str]]:
+    """Recover letters whose font names them but whose text map reports punctuation.
+
+    Some producers emit /ToUnicode maps that send ligature codes to their ASCII
+    slot, so a `/Differences [33 /ff]` glyph reads as `!`. Fonts without any
+    encoding have the same fault through their built-in Type1 encoding. The glyph
+    name identifies the letters; only punctuation readings are replaced.
+    """
+    cached = getattr(pdf, "_glyph_repairs", None)
+    if cached is not None:
+        return cached
+    from io import BytesIO
+
+    from fontTools import agl
+    from pdfminer.cmapdb import CMapParser, FileUnicodeMap
+    from pdfminer.pdftypes import resolve1
+    from pdfminer.psparser import PSLiteral
+
+    def name(value):
+        value = resolve1(value)
+        return value.name if isinstance(value, PSLiteral) else str(value or "")
+
+    def letters(glyph):
+        return clean_text(agl.toUnicode(glyph))
+
+    repairs, seen = {}, set()
+    for page in pdf.pages:
+        page_obj = getattr(page, "page_obj", None)
+        fonts = resolve1((getattr(page_obj, "resources", None) or {}).get("Font")) or {}
+        for reference in fonts.values():
+            spec = resolve1(reference)
+            if not isinstance(spec, dict):
+                continue
+            base = name(spec.get("BaseFont"))
+            if base in seen or name(spec.get("Subtype")) not in {"Type1", "TrueType", "MMType1"}:
+                continue
+            seen.add(base)
+            names = {}
+            encoding = resolve1(spec.get("Encoding"))
+            if isinstance(encoding, dict):
+                code = 0
+                for entry in resolve1(encoding.get("Differences")) or []:
+                    entry = resolve1(entry)
+                    if isinstance(entry, int):
+                        code = entry
+                    elif isinstance(entry, PSLiteral):
+                        names[code] = entry.name
+                        code += 1
+            elif encoding is None and "ToUnicode" not in spec:
+                stream = resolve1((resolve1(spec.get("FontDescriptor")) or {}).get("FontFile"))
+                try:
+                    data = stream.get_data()
+                    clear = data[:int(resolve1(stream.attrs.get("Length1", len(data))))]
+                except Exception:
+                    clear = b""
+                for code, glyph in re.findall(rb"dup\s+(\d+)\s*/([^\s/\[\]{}()<>]+)\s+put", clear):
+                    names[int(code)] = glyph.decode("latin-1")
+            if not names:
+                continue
+            reported = {}
+            if "ToUnicode" in spec:
+                try:
+                    cmap = FileUnicodeMap()
+                    CMapParser(cmap, BytesIO(resolve1(spec["ToUnicode"]).get_data())).run()
+                    reported = dict(cmap.cid2unichr)
+                except Exception:
+                    continue
+            mapping = {}
+            for code, glyph in names.items():
+                actual = letters(glyph)
+                seen_as = reported.get(code, chr(code) if code < 256 else "")
+                if (actual and actual.isalpha() and seen_as and seen_as != actual
+                        and not any(x.isalnum() for x in seen_as)):
+                    mapping[seen_as] = actual
+            if mapping:
+                repairs[base] = mapping
+    pdf._glyph_repairs = repairs
+    return repairs
+
+def line_number_marks(pdf) -> dict[int, list[dict]]:
+    """Find manuscript line numbers printed in a page margin (e.g. lineno.sty).
+
+    A column qualifies when its digits climb by one down the page, nothing on
+    the page lies beyond it, and it recurs on several pages. Row numbers in a
+    table fail the margin test because the table sits inside the body text.
+    """
+    candidates, pages = {}, {}
+    for number, page in enumerate(pdf.pages, 1):
+        words = page.extract_words()
+        digits = [w for w in words if re.fullmatch(r"\d{1,5}", w["text"])]
+        others = [w for w in words if not re.fullmatch(r"\d{1,5}", w["text"])]
+        pages[number] = (digits, others)
+        columns = {}
+        for word in digits:
+            columns.setdefault(round(word["x1"] / 2), []).append(word)
+        for key, column in columns.items():
+            column.sort(key=lambda w: w["top"])
+            values = [int(w["text"]) for w in column]
+            steps = [b - a for a, b in zip(values, values[1:])]
+            if len(column) < 6 or sum(s == 1 for s in steps) < .8 * len(steps):
+                continue
+            left, right = min(w["x0"] for w in column), max(w["x1"] for w in column)
+            beside = [w for w in others if column[0]["top"] - 2 <= w["top"] <= column[-1]["bottom"] + 2]
+            if all(w["x0"] >= right for w in beside) or all(w["x1"] <= left for w in beside):
+                candidates.setdefault(key, set()).add(number)
+    needed = 1 if len(pdf.pages) < 4 else 2
+    keys = {k for k, found in candidates.items() if len(found) >= needed}
+    marks = {}
+    for number, (digits, _) in pages.items():
+        found = [w for w in digits if any(abs(round(w["x1"] / 2) - k) <= 1 for k in keys)]
+        if found:
+            marks[number] = [{"text": w["text"], "bbox": [w["x0"], w["top"], w["x1"], w["bottom"]]}
+                             for w in sorted(found, key=lambda w: w["top"])]
+    return marks
+
+
+def strip_line_numbers(text: str, numbers: list[str]) -> str:
+    """Remove line numbers a parser merged into a paragraph, keeping words joined."""
+    found, cursor = [], 0
+    for value in numbers:
+        match = re.compile(rf"(?:(?<=[^\W\d_])|(?<=\s)|^){value}(?=\s|$)").search(text, cursor)
+        if match:
+            found.append(match)
+            cursor = match.end()
+    # A paragraph that merely mentions such a number is not interleaved, but a
+    # number glued inside a rejoined word or at a block edge is always an artifact.
+    if len(found) < 2 or len(found) < .6 * len(numbers):
+        found = [m for m in found if m.start() == 0 or m.end() == len(text)
+                 or re.match(r"[a-z]\d+ [a-z]", text[m.start() - 1:m.end() + 2])]
+    for match in reversed(found):
+        a, b = match.span()
+        before = text[a - 1] if a else ""
+        if before.isalpha() and text[b + 1:b + 2].islower():
+            text = text[:a] + text[b + 1:]  # hyphenation joined around the number
+        elif before.isalpha():
+            text = text[:a] + text[b:]
+        else:
+            text = text[:max(0, a - 1)] + text[b:] if a else text[b:].lstrip()
+    return re.sub(r"\s+", " ", text).strip()
+
 
 def _native_format(text: str, regions: list[Region], pdf, *, block_id: str = "", cache: Path | None = None) -> tuple[str, list[dict]]:
     """Recover emphasis and scripts through literal alignment and native baselines.
@@ -94,6 +234,8 @@ def _native_format(text: str, regions: list[Region], pdf, *, block_id: str = "",
     horizontal fraction rule. This prevents interpreting ordinary `12` as `1/2`.
     """
     units = []
+    repairs = glyph_repairs(pdf)
+    remapped: dict[int, int] = {}
     for region in regions:
         page = pdf.pages[region.page - 1]
         box = tuple(region.bbox)
@@ -102,21 +244,28 @@ def _native_format(text: str, regions: list[Region], pdf, *, block_id: str = "",
         words = page.crop(box).extract_words(extra_attrs=["fontname", "size"], return_chars=True)
         for word in words:
             for char in word["chars"]:
-                for letter in clean_text(char["text"]):
+                fixed = repairs.get(char["fontname"], {}).get(char["text"])
+                for letter in clean_text(fixed if fixed is not None else char["text"]):
                     if not letter.isspace():
+                        if fixed is not None:
+                            remapped[len(units)] = id(char)
                         units.append((letter, char, region.page))
     native = "".join(x[0] for x in units).replace("\u2212", "-")
     positions = [i for i, c in enumerate(text) if not c.isspace()]
     compact = "".join(text[i] for i in positions).replace("\u2212", "-")
-    if "\ufffd" in compact:
-        repairs = []
+    if "\ufffd" in compact or remapped:
+        fixes = []
         for tag, a, b, c, d in SequenceMatcher(None, native, compact, autojunk=False).get_opcodes():
             replacement = native[a:b]
-            if (tag == "replace" and re.fullmatch(r"\ufffd+", compact[c:d]) and replacement
+            glyphs = len(dict.fromkeys(remapped.get(i) for i in range(a, b)))
+            misread = (tag == "replace" and all(i in remapped for i in range(a, b))
+                       and len(compact[c:d]) == glyphs
+                       and not any(x.isalnum() for x in compact[c:d]))
+            if (tag == "replace" and (re.fullmatch(r"\ufffd+", compact[c:d]) or misread) and replacement
                     and not any(unicodedata.category(x) in {"Cc", "Co", "Cs"} for x in replacement)
                     and "\ufffd" not in replacement and "cid:" not in replacement):
-                repairs.append((positions[c], positions[d - 1] + 1, replacement))
-        for a, b, replacement in reversed(repairs):
+                fixes.append((positions[c], positions[d - 1] + 1, replacement))
+        for a, b, replacement in reversed(fixes):
             text = text[:a] + replacement + text[b:]
         positions = [i for i, c in enumerate(text) if not c.isspace()]
         compact = "".join(text[i] for i in positions).replace("\u2212", "-")
@@ -493,6 +642,22 @@ def normalize(raw: dict, source: Path, cache: Path, extraction: dict) -> Documen
                 removed.append({"kind": item.label.value, "text": clean_text(item.text),
                     "regions": [r.__dict__ for r in _regions(item, doc, pdf)]})
         overrides, extra_captions, extra_labels = _prepare_fragments(doc, pdf)
+        marks = line_number_marks(pdf)
+        for page_no, page_marks in marks.items():
+            removed.append({"kind": "line_number", "text": " ".join(m["text"] for m in page_marks),
+                "regions": [{"page": page_no, "bbox": m["bbox"],
+                             "page_size": [float(pdf.pages[page_no - 1].width), float(pdf.pages[page_no - 1].height)]}
+                            for m in page_marks]})
+
+        def margin_only(regions):
+            return bool(regions) and all(
+                any(m["bbox"][0] - 3 <= (r.bbox[0] + r.bbox[2]) / 2 <= m["bbox"][2] + 3
+                    and m["bbox"][1] - 3 <= (r.bbox[1] + r.bbox[3]) / 2 <= m["bbox"][3] + 3
+                    for m in marks.get(r.page, [])) for r in regions)
+
+        def overlapping_numbers(regions):
+            return [m["text"] for r in sorted(regions, key=lambda r: (r.page, r.bbox[1]))
+                    for m in marks.get(r.page, []) if r.bbox[1] - 2 <= (m["bbox"][1] + m["bbox"][3]) / 2 <= r.bbox[3] + 2]
         continuation_ids = set()
         for number, (item, tree_level) in enumerate(items):
             if not hasattr(item, "label"):
@@ -511,6 +676,10 @@ def normalize(raw: dict, source: Path, cache: Path, extraction: dict) -> Documen
                 continue
             if item.self_ref in caption_refs:
                 continue
+            if marks and re.fullmatch(r"[\d\s]+", text) and margin_only(regions):
+                continue  # A margin line number; its region is listed under removed.
+            if marks and text:
+                text = strip_line_numbers(text, overlapping_numbers(regions))
             if not regions and re.fullmatch(r"[.\u00b7\u2022\s]*", text):
                 removed.append({"kind": "empty_source_marker", "text": text,
                                 "reason": "Parser marker has zero source area", "regions": []})

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from reading.cli import select_inputs
 from reading.epub import plain_segments, render_epub, text_html, block_html, xhtml
-from reading.extract import _native_format, _prepare_fragments, _group_panels, _ink_box, clean_text, item_text, select_title
+from reading.extract import _native_format, _prepare_fragments, _group_panels, _ink_box, clean_text, item_text, select_title, strip_line_numbers
 from reading.model import Block, Document, ReadingProfile, Region, atomic_json, digest, document_assets
 from reading.pdf import tex_escape, text_tex
 from reading.pipeline import receipt_matches
@@ -116,6 +116,27 @@ class NativeNotationTests(unittest.TestCase):
         text, _ = _native_format("Z = \ufffd i", [Region(1, [0, 0, 200, 100], [612, 792])],
                                  self.native("Z = \u2211 i"))
         self.assertEqual(text, "Z = \u2211 i")
+
+    def test_misread_ligature_glyph_uses_font_glyph_name(self):
+        pdf = self.native("Cardi!University")
+        chars = pdf.pages[0].crop(None).extract_words()[0]["chars"]
+        for char in chars:
+            char["fontname"] = "F1"
+        pdf._glyph_repairs = {"F1": {"!": "ff"}}
+        text, _ = _native_format("Cardi! University", [Region(1, [0, 0, 200, 100], [612, 792])], pdf)
+        self.assertEqual(text, "Cardiff University")
+    def test_real_exclamation_is_kept_when_font_is_clean(self):
+        pdf = self.native("Zombies, run!")
+        pdf._glyph_repairs = {}
+        text, _ = _native_format("Zombies, run!", [Region(1, [0, 0, 200, 100], [612, 792])], pdf)
+        self.assertEqual(text, "Zombies, run!")
+
+    def test_margin_line_numbers_are_removed_from_merged_paragraphs(self):
+        self.assertEqual(strip_line_numbers("can promote physi53 cal activity, they 54 struggle", ["53", "54"]),
+                         "can promote physical activity, they struggle")
+        self.assertEqual(strip_line_numbers("Abstract 51", ["51"]), "Abstract")
+        self.assertEqual(strip_line_numbers("we tested 82 people on day 3", ["80", "81", "82", "83"]),
+                         "we tested 82 people on day 3")
 
     def test_inline_crop_uses_glyph_outline_instead_of_shifted_font_box(self):
         char = {"x0": 20, "top": 80, "x1": 30, "bottom": 90,
